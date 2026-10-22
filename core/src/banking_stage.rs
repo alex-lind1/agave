@@ -343,6 +343,7 @@ impl BankingStage {
         );
         let exit = exit.clone();
         let shutdown_signal = self.banking_shutdown_signal.clone();
+        let record_sender = self.transaction_recorder.record_sender.clone();
         threads.push(
             Builder::new()
                 .name("solBnkTxSched".to_string())
@@ -351,6 +352,7 @@ impl BankingStage {
                         exit,
                         scheduler_config,
                         decision_maker,
+                        record_sender,
                         receive_and_buffer,
                         sharable_banks,
                         scheduler,
@@ -561,6 +563,7 @@ mod external {
                 self.worker_exit_signal.clone(),
                 progress_tracker,
                 shared_leader_state,
+                self.transaction_recorder.record_sender.clone(),
                 worker_metrics,
                 self.alpenglow_slot_clock.clone(),
             ));

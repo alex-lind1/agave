@@ -2119,6 +2119,7 @@ fn test_latest_parent_coalesces() {
             end_slot: 11,
             parent_block: Block::new_unique(7),
             block_timer: Instant::now(),
+            compensation_enabled: None,
         })
         .unwrap();
     ReplayStage::try_send_latest_optimistic_parent(
@@ -2129,6 +2130,7 @@ fn test_latest_parent_coalesces() {
             end_slot: 15,
             parent_block: Block::new_unique(11),
             block_timer: Instant::now(),
+            compensation_enabled: None,
         },
     );
     assert_eq!(receiver.try_recv().unwrap().start_slot, 12);
@@ -2141,6 +2143,7 @@ fn test_latest_parent_coalesces() {
             end_slot: 22,
             parent_block: Block::new_unique(19),
             block_timer: Instant::now(),
+            compensation_enabled: None,
         })
         .unwrap();
     ReplayStage::try_send_latest_optimistic_parent(
@@ -2151,6 +2154,7 @@ fn test_latest_parent_coalesces() {
             end_slot: 23,
             parent_block: Block::new_unique(19),
             block_timer: Instant::now(),
+            compensation_enabled: None,
         },
     );
     assert_eq!(receiver.try_recv().unwrap().end_slot, 23);
@@ -2163,6 +2167,7 @@ fn test_latest_parent_coalesces() {
             end_slot: 23,
             parent_block: Block::new_unique(19),
             block_timer: Instant::now(),
+            compensation_enabled: None,
         })
         .unwrap();
     ReplayStage::try_send_latest_optimistic_parent(
@@ -2173,6 +2178,7 @@ fn test_latest_parent_coalesces() {
             end_slot: 19,
             parent_block: Block::new_unique(15),
             block_timer: Instant::now(),
+            compensation_enabled: None,
         },
     );
     assert_eq!(receiver.try_recv().unwrap().start_slot, 20);

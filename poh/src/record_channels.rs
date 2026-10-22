@@ -84,6 +84,12 @@ pub struct RecordSender {
 }
 
 impl RecordSender {
+    /// Returns whether the channel is open for this bank, regardless of available capacity.
+    pub fn is_recording(&self, bank_id: BankId) -> bool {
+        BankIdAllowedInsertions::bank_id(self.bank_id_allowed_insertions.0.load(Ordering::Acquire))
+            == EncodedBankId::new(bank_id)
+    }
+
     pub fn try_send(&self, record: Record) -> Result<Option<usize>, RecordSenderError> {
         let num_transactions = record.transactions.len();
         assert!(num_transactions > 0);
@@ -193,9 +199,6 @@ impl RecordReceiver {
 
     /// Re-enable the channel after a shutdown.
     pub fn restart(&mut self, bank_id: BankId) {
-        let bank_id = EncodedBankId::new(bank_id);
-        assert!(self.receiver.is_empty()); // Should be empty before restarting.
-
         // Reset transaction indexes if tracking them - BEFORE allowing new insertions.
         let transaction_indexes_lock =
             self.transaction_indexes
@@ -206,15 +209,26 @@ impl RecordReceiver {
                     lock
                 });
 
-        self.bank_id_allowed_insertions.0.store(
-            BankIdAllowedInsertions::encoded_value(bank_id, self.capacity),
-            Ordering::Release,
-        );
+        self.enable_sends(bank_id);
 
         // Drop lock AFTER allowing new insertions. This makes any sends grabbing locks
         // wait until after the bank id has been changed. Meaning the CAS in try_send
         // will always succeed, if passing previous checks.
         drop(transaction_indexes_lock);
+    }
+
+    /// Re-enable sends for the same bank after shutdown and drain, preserving transaction indexes.
+    pub fn resume(&mut self, bank_id: BankId) {
+        assert!(self.is_shutdown());
+        self.enable_sends(bank_id);
+    }
+
+    fn enable_sends(&self, bank_id: BankId) {
+        assert!(self.receiver.is_empty());
+        self.bank_id_allowed_insertions.0.store(
+            BankIdAllowedInsertions::encoded_value(EncodedBankId::new(bank_id), self.capacity),
+            Ordering::Release,
+        );
     }
 
     /// Drain all records that have been enqueued or reserved by active senders.
@@ -378,6 +392,7 @@ mod tests {
         let (sender, mut receiver) = record_channels(false);
 
         // Initially shutdown.
+        assert!(!sender.is_recording(BankId::new(1)));
         assert!(matches!(
             sender.try_send(test_record(BankId::new(0), 1)),
             Err(RecordSenderError::Shutdown)
@@ -385,6 +400,8 @@ mod tests {
 
         // Restart for bank_id 1.
         receiver.restart(BankId::new(1));
+        assert!(sender.is_recording(BankId::new(1)));
+        assert!(!sender.is_recording(BankId::new(0)));
 
         // Record for bank_id 0 fails.
         assert!(matches!(
@@ -407,6 +424,7 @@ mod tests {
         }
 
         // Another record for bank_id 1 fails because the channel is full.
+        assert!(sender.is_recording(BankId::new(1)));
         assert!(matches!(
             sender.try_send(test_record(BankId::new(1), 1)),
             Err(RecordSenderError::Full)
@@ -451,6 +469,14 @@ mod tests {
         ));
 
         assert!(*sender.transaction_indexes.as_ref().unwrap().lock().unwrap() == 4);
+
+        receiver.shutdown();
+        assert_eq!(receiver.drain_after_shutdown().count(), 2);
+        receiver.resume(BankId::new(1));
+        assert!(matches!(
+            sender.try_send(test_record(BankId::new(1), 1)),
+            Ok(Some(4))
+        ));
     }
 }
 

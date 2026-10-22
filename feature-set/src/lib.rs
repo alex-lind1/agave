@@ -1603,6 +1603,10 @@ pub mod alpenglow_fast_leader_handover {
     solana_pubkey::declare_id!("FLh2kvwNhDNN6kkQrwdDQ4p5FrgdqxnwykgMUryABRwT");
 }
 
+pub mod flh_slot_time_compensation {
+    solana_pubkey::declare_id!("FLHCompensation11111111111111111111111111111");
+}
+
 pub mod relax_fee_payer_constraint {
     solana_pubkey::declare_id!("FEEXbxUuKobtrt1qNK5pjtzbPQhsppBTrNNG74xu4mai");
 }
@@ -2789,6 +2793,10 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         (
             alpenglow_fast_leader_handover::id(),
             "SIMD-0326: Alpenglow fast leader handover",
+        ),
+        (
+            flh_slot_time_compensation::id(),
+            "SIMD-0630: FLH slot time compensation",
         ),
         (
             relax_fee_payer_constraint::id(),

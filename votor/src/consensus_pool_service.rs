@@ -455,6 +455,7 @@ impl ConsensusPoolService {
                     end_slot,
                     parent_block,
                     block_timer: Instant::now(),
+                    compensation_enabled: None,
                 }));
                 stats.parent_ready_produce_window += 1;
             }

@@ -81,15 +81,16 @@ impl TimerManager {
     pub(crate) fn set_timeouts(
         &self,
         slot: Slot,
+        started_at: Instant,
         standstill_slot: Option<Slot>,
-        delta_first_fec_set: Duration,
+        delta_first_block: Duration,
         delta_block: Duration,
     ) -> bool {
         let timeout_inserted = self.timers.write().set_timeouts(
             slot,
-            Instant::now(),
+            started_at,
             standstill_slot,
-            delta_first_fec_set,
+            delta_first_block,
             delta_block,
         );
         if timeout_inserted {
@@ -133,11 +134,10 @@ mod tests {
             Arc::new(MigrationStatus::post_migration_status()),
         );
         let delta_block = Duration::from_millis(DEFAULT_MS_PER_SLOT);
-        let delta_first_fec_set = delta_block;
         let slot = 52;
         let start = Instant::now();
-        assert!(timer_manager.set_timeouts(slot, None, delta_first_fec_set, delta_block));
-        assert!(!timer_manager.set_timeouts(slot, None, delta_first_fec_set, delta_block));
+        assert!(timer_manager.set_timeouts(slot, start, None, delta_block, delta_block,));
+        assert!(!timer_manager.set_timeouts(slot, start, None, delta_block, delta_block,));
         // Should see the first two timeout events at DELTA_TIMEOUT + delta_block.
         let mut timeouts_received = 0;
         while timeouts_received < 2 && Instant::now().duration_since(start) < Duration::from_secs(2)
@@ -155,8 +155,7 @@ mod tests {
                     VotorEvent::TimeoutCrashedLeader(s) => {
                         assert_eq!(s, slot);
                         assert!(
-                            Instant::now().duration_since(start)
-                                >= DELTA_TIMEOUT + delta_first_fec_set
+                            Instant::now().duration_since(start) >= DELTA_TIMEOUT + delta_block
                         );
                         timeouts_received += 1;
                     }
@@ -187,14 +186,15 @@ mod tests {
 
         let old_slot = 52;
         let old_delta = Duration::from_secs(5);
-        assert!(timer_manager.set_timeouts(old_slot, None, old_delta, old_delta));
+        assert!(timer_manager.set_timeouts(old_slot, Instant::now(), None, old_delta, old_delta,));
         std::thread::sleep(Duration::from_millis(500));
 
         let new_slot = 1_000;
         assert!(timer_manager.set_timeouts(
             new_slot,
+            Instant::now(),
             None,
-            Duration::ZERO,
+            Duration::from_millis(1),
             Duration::from_millis(1),
         ));
 

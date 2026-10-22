@@ -1809,6 +1809,7 @@ impl ReplayStage {
                 block_id,
             },
             block_timer: Instant::now(),
+            compensation_enabled: None,
         };
 
         Self::try_send_latest_optimistic_parent(

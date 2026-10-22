@@ -46,6 +46,15 @@ impl EntryBytesBudget {
             }
         }
     }
+
+    /// Releases a successful reservation for bytes that were never sent for recording.
+    pub fn release(&self, bytes: u64) {
+        self.consumed
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |consumed| {
+                consumed.checked_sub(bytes)
+            })
+            .expect("cannot release more entry bytes than were reserved");
+    }
 }
 
 #[cfg(test)]

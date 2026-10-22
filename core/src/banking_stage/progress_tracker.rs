@@ -5,11 +5,11 @@ use {
     super::alpenglow_timing::{ALPENGLOW_PROGRESS_STEP, alpenglow_slot_progress},
     crate::banking_stage::consume_worker::ConsumeWorkerMetrics,
     agave_scheduler_bindings::ProgressMessage,
-    agave_votor::slot_clock::SharedAlpenglowSlotClock,
+    agave_votor::slot_clock::{AlpenglowSlotInfo, SharedAlpenglowSlotClock},
     solana_clock::Slot,
     solana_cost_model::cost_tracker::{SharedAllocatedAccountsDataSize, SharedBlockCost},
-    solana_poh::poh_recorder::SharedLeaderState,
-    solana_runtime::{bank::BankId, leader_schedule_utils::last_of_consecutive_leader_slots},
+    solana_poh::{poh_recorder::SharedLeaderState, record_channels::RecordSender},
+    solana_runtime::bank::BankId,
     std::{
         sync::{
             Arc,
@@ -27,6 +27,7 @@ pub fn spawn(
     exit: Arc<AtomicBool>,
     mut producer: shaq::spsc::Producer<ProgressMessage>,
     shared_leader_state: SharedLeaderState,
+    record_sender: RecordSender,
     worker_metrics: Vec<Arc<ConsumeWorkerMetrics>>,
     alpenglow_slot_clock: SharedAlpenglowSlotClock,
 ) -> JoinHandle<()> {
@@ -36,6 +37,7 @@ pub fn spawn(
             ProgressTracker::new(
                 exit,
                 shared_leader_state,
+                record_sender,
                 worker_metrics,
                 alpenglow_slot_clock,
             )
@@ -47,6 +49,7 @@ pub fn spawn(
 struct ProgressTracker {
     exit: Arc<AtomicBool>,
     shared_leader_state: SharedLeaderState,
+    record_sender: RecordSender,
     worker_metrics: Vec<(String, Arc<ConsumeWorkerMetrics>)>,
     alpenglow_slot_clock: SharedAlpenglowSlotClock,
 
@@ -59,12 +62,14 @@ impl ProgressTracker {
     fn new(
         exit: Arc<AtomicBool>,
         shared_leader_state: SharedLeaderState,
+        record_sender: RecordSender,
         worker_metrics: Vec<Arc<ConsumeWorkerMetrics>>,
         alpenglow_slot_clock: SharedAlpenglowSlotClock,
     ) -> Self {
         Self {
             exit,
             shared_leader_state,
+            record_sender,
             worker_metrics: worker_metrics
                 .into_iter()
                 .enumerate()
@@ -86,6 +91,7 @@ impl ProgressTracker {
                     message.leader_state,
                     message.current_slot,
                     message.current_slot_progress,
+                    message.target_bank_time_ms,
                     self.last_observed_bank_id,
                 );
                 if Some(progress) != last_published_progress {
@@ -105,13 +111,10 @@ impl ProgressTracker {
     }
 
     fn wait_for_next_progress_boundary(&self) {
-        let deadline = self.alpenglow_slot_clock.load().and_then(|slot_info| {
-            next_alpenglow_progress_deadline(
-                slot_info.started_at,
-                slot_info.slot_duration,
-                Instant::now(),
-            )
-        });
+        let deadline = self
+            .alpenglow_slot_clock
+            .load()
+            .and_then(|slot_info| next_alpenglow_progress_deadline(&slot_info, Instant::now()));
         let Some(deadline) = deadline else {
             std::thread::yield_now();
             return;
@@ -143,7 +146,19 @@ impl ProgressTracker {
         let (next_leader_range_start, next_leader_range_end) = leader_state
             .next_leader_slot_range()
             .unwrap_or((u64::MAX, u64::MAX));
-        let progress_message = if let Some(working_bank) = leader_state.working_bank() {
+        let mut message = ProgressMessage {
+            leader_state: agave_scheduler_bindings::NOT_LEADER,
+            current_slot_progress: 0,
+            epoch: 0,
+            current_slot: 0,
+            next_leader_slot: next_leader_range_start,
+            leader_range_end: next_leader_range_end,
+            remaining_cost_units: 0,
+            remaining_allocated_accounts_data_size: 0,
+            latest_blockhash: [0; 32],
+            target_bank_time_ms: 0,
+        };
+        if let Some(working_bank) = leader_state.working_bank() {
             let bank_id = working_bank.bank_id();
             // If new bank grab the cost tracker lock to get limits and shared costs.
             // This avoids needing to lock except on bank switches.
@@ -160,33 +175,42 @@ impl ProgressTracker {
                 self.last_observed_bank_id = Some(bank_id);
             }
 
-            let current_slot_progress = self
-                .alpenglow_slot_clock
-                .load()
-                .map(|slot_info| {
-                    let duration_since_slot_start =
-                        now.saturating_duration_since(slot_info.started_at);
-                    alpenglow_bank_progress(
-                        working_bank.slot(),
-                        slot_info.slot,
-                        duration_since_slot_start,
-                        Duration::from_nanos_u128(working_bank.ns_per_slot),
-                    )
-                })
-                .unwrap_or(0);
+            let slot_duration = Duration::from_nanos_u128(working_bank.ns_per_slot);
+            let (current_slot_progress, block_duration) =
+                self.alpenglow_slot_clock
+                    .load()
+                    .map_or((0, slot_duration), |slot_info| {
+                        let slot_info = AlpenglowSlotInfo {
+                            slot_duration,
+                            ..slot_info
+                        };
+                        let duration_since_slot_start =
+                            now.saturating_duration_since(slot_info.started_at);
+                        let progress = alpenglow_bank_progress(
+                            working_bank.slot(),
+                            &slot_info,
+                            duration_since_slot_start,
+                        );
+                        let block_duration = if working_bank.slot() == slot_info.slot {
+                            slot_info.first_slot_duration()
+                        } else {
+                            slot_duration
+                        };
+                        (progress, block_duration)
+                    });
 
-            ProgressMessage {
-                leader_state: agave_scheduler_bindings::LEADER_READY,
-                current_slot_progress,
-                epoch: working_bank.epoch(),
-                current_slot: working_bank.slot(),
-                next_leader_slot: next_leader_range_start,
-                leader_range_end: next_leader_range_end,
-                remaining_cost_units: self.remaining_block_cost(),
-                remaining_allocated_accounts_data_size: self
-                    .remaining_allocated_accounts_data_size(),
-                latest_blockhash: working_bank.last_blockhash().to_bytes(),
-                target_bank_time_ms: target_bank_time_ms(working_bank.ns_per_slot),
+            message.current_slot = working_bank.slot();
+            message.current_slot_progress = current_slot_progress;
+            if self.record_sender.is_recording(bank_id) {
+                message.leader_state = agave_scheduler_bindings::LEADER_READY;
+                message.epoch = working_bank.epoch();
+                message.remaining_cost_units = self.remaining_block_cost();
+                message.remaining_allocated_accounts_data_size =
+                    self.remaining_allocated_accounts_data_size();
+                message.latest_blockhash = working_bank.last_blockhash().to_bytes();
+                message.target_bank_time_ms = target_bank_time_ms(block_duration.as_nanos());
+            } else {
+                message.leader_state = agave_scheduler_bindings::LEADER_STARTING;
             }
         } else {
             self.last_observed_bank_id = None;
@@ -195,46 +219,25 @@ impl ProgressTracker {
             let (current_slot, current_slot_progress, window_expired) = {
                 let slot_info = self.alpenglow_slot_clock.load()?;
                 let duration_since_slot_start = now.saturating_duration_since(slot_info.started_at);
-                let remaining_slots =
-                    last_of_consecutive_leader_slots(slot_info.slot) - slot_info.slot + 1;
-                let remaining_window_duration = slot_info
-                    .slot_duration
-                    .saturating_mul(remaining_slots as u32);
                 // The estimate is only valid within the anchored window.
                 // Stop reporting LEADER_STARTING when the anchored window expires.
-                let window_expired = duration_since_slot_start >= remaining_window_duration;
-                let (slot, progress) = alpenglow_slot_progress(
-                    slot_info.slot,
-                    duration_since_slot_start,
-                    slot_info.slot_duration,
-                );
+                let window_expired = duration_since_slot_start >= slot_info.window_duration();
+                let (slot, progress) =
+                    alpenglow_slot_progress(&slot_info, duration_since_slot_start);
                 (slot, progress, window_expired)
             };
 
             // No bank yet but we may already be inside our leader window.
-            let leader_state = if !window_expired
+            if !window_expired
                 && (next_leader_range_start..=next_leader_range_end).contains(&current_slot)
             {
-                agave_scheduler_bindings::LEADER_STARTING
-            } else {
-                agave_scheduler_bindings::NOT_LEADER
-            };
-
-            ProgressMessage {
-                leader_state,
-                current_slot_progress,
-                epoch: 0,
-                current_slot,
-                next_leader_slot: next_leader_range_start,
-                leader_range_end: next_leader_range_end,
-                remaining_cost_units: 0,
-                remaining_allocated_accounts_data_size: 0,
-                latest_blockhash: [0; 32],
-                target_bank_time_ms: 0,
+                message.leader_state = agave_scheduler_bindings::LEADER_STARTING;
             }
-        };
+            message.current_slot = current_slot;
+            message.current_slot_progress = current_slot_progress;
+        }
 
-        Some(progress_message)
+        Some(message)
     }
 
     /// If leader get the remaining block cost. Otherwise 0.
@@ -262,10 +265,16 @@ fn target_bank_time_ms(ns_per_slot: u128) -> u16 {
 }
 
 fn next_alpenglow_progress_deadline(
-    started_at: Instant,
-    slot_duration: Duration,
+    slot_info: &AlpenglowSlotInfo,
     now: Instant,
 ) -> Option<Instant> {
+    let first_slot_duration = slot_info.first_slot_duration();
+    let first_slot_end = slot_info.started_at.checked_add(first_slot_duration)?;
+    let (started_at, slot_duration) = if now < first_slot_end {
+        (slot_info.started_at, first_slot_duration)
+    } else {
+        (first_slot_end, slot_info.slot_duration)
+    };
     let progress_interval = slot_duration / u32::from(100 / ALPENGLOW_PROGRESS_STEP);
     if progress_interval.is_zero() {
         return None;
@@ -278,17 +287,20 @@ fn next_alpenglow_progress_deadline(
     let next_boundary_nanos = completed_intervals
         .checked_add(1)?
         .checked_mul(progress_interval.as_nanos())?;
-    started_at.checked_add(Duration::from_nanos_u128(next_boundary_nanos))
+    let deadline = started_at.checked_add(Duration::from_nanos_u128(next_boundary_nanos))?;
+    Some(if now < first_slot_end {
+        deadline.min(first_slot_end)
+    } else {
+        deadline
+    })
 }
 
 fn alpenglow_bank_progress(
     bank_slot: Slot,
-    window_start_slot: Slot,
+    slot_info: &AlpenglowSlotInfo,
     elapsed: Duration,
-    slot_duration: Duration,
 ) -> u8 {
-    let (clock_slot, clock_progress) =
-        alpenglow_slot_progress(window_start_slot, elapsed, slot_duration);
+    let (clock_slot, clock_progress) = alpenglow_slot_progress(slot_info, elapsed);
     match bank_slot.cmp(&clock_slot) {
         std::cmp::Ordering::Less => 100,
         std::cmp::Ordering::Equal => clock_progress,
@@ -299,9 +311,13 @@ fn alpenglow_bank_progress(
 #[cfg(test)]
 mod tests {
     use {
-        super::*, solana_clock::DEFAULT_TICKS_PER_SLOT,
-        solana_epoch_schedule::MINIMUM_SLOTS_PER_EPOCH, solana_leader_schedule::SlotLeader,
-        solana_poh::poh_recorder::LeaderState, solana_runtime::bank::Bank,
+        super::*,
+        agave_votor::common::HANDOVER_COMPENSATION,
+        solana_clock::DEFAULT_TICKS_PER_SLOT,
+        solana_epoch_schedule::MINIMUM_SLOTS_PER_EPOCH,
+        solana_leader_schedule::SlotLeader,
+        solana_poh::{poh_recorder::LeaderState, record_channels::record_channels},
+        solana_runtime::bank::Bank,
     };
 
     #[test]
@@ -315,12 +331,13 @@ mod tests {
         let mut progress_tracker = ProgressTracker::new(
             Arc::default(),
             shared_leader_state.clone(),
+            record_channels(false).0,
             vec![],
             clock.clone(),
         );
 
         assert!(progress_tracker.produce_progress_message(now).is_none());
-        clock.update(0, now, slot_duration);
+        clock.update(0, now, slot_duration, Duration::ZERO);
         let message = progress_tracker.produce_progress_message(now).unwrap();
         assert_eq!(message.leader_state, agave_scheduler_bindings::NOT_LEADER);
         assert_eq!(message.current_slot, 0);
@@ -343,7 +360,7 @@ mod tests {
         // Slot estimates follow the clock rather than the tick height.
         let message = progress_tracker.produce_progress_message(now).unwrap();
         assert_eq!(message.current_slot, 0);
-        clock.update_leader(2, now, slot_duration);
+        clock.update_leader(2, now, slot_duration, Duration::ZERO);
         let message = progress_tracker.produce_progress_message(now).unwrap();
         assert_eq!(message.leader_state, agave_scheduler_bindings::NOT_LEADER);
         assert_eq!(message.current_slot, 2);
@@ -380,7 +397,7 @@ mod tests {
             Some(leader_first_tick),
             Some((4, 7)),
         )));
-        clock.update_leader(4, now - slot_duration / 20, slot_duration);
+        clock.update_leader(4, now - slot_duration / 20, slot_duration, Duration::ZERO);
         let message = progress_tracker.produce_progress_message(now).unwrap();
         assert_eq!(
             message.leader_state,
@@ -402,7 +419,7 @@ mod tests {
             Some(slot_5_boundary + 1),
             Some((5, 7)),
         )));
-        clock.update_leader(5, now, slot_duration);
+        clock.update_leader(5, now, slot_duration, Duration::ZERO);
         let message = progress_tracker.produce_progress_message(now).unwrap();
         assert_eq!(message.current_slot, 5);
         assert_eq!(
@@ -417,9 +434,11 @@ mod tests {
         let mut shared_leader_state = SharedLeaderState::new(0, None, None);
         let ticks_per_slot = DEFAULT_TICKS_PER_SLOT;
         let clock = SharedAlpenglowSlotClock::default();
+        let (record_sender, mut record_receiver) = record_channels(false);
         let mut progress_tracker = ProgressTracker::new(
             Arc::default(),
             shared_leader_state.clone(),
+            record_sender,
             vec![],
             clock.clone(),
         );
@@ -427,6 +446,7 @@ mod tests {
         let (bank, _bank_forks) =
             Bank::new_for_tests(&solana_genesis_config::create_genesis_config(1).0)
                 .wrap_with_bank_forks_for_tests();
+        record_receiver.restart(bank.bank_id());
         shared_leader_state.store(Arc::new(LeaderState::new(
             Some(bank.clone()),
             bank.tick_height(),
@@ -455,6 +475,23 @@ mod tests {
             target_bank_time_ms(bank.ns_per_slot)
         );
 
+        record_receiver.shutdown();
+        let paused = progress_tracker.produce_progress_message(now).unwrap();
+        assert_eq!(
+            paused.leader_state,
+            agave_scheduler_bindings::LEADER_STARTING
+        );
+        assert_eq!(paused.current_slot, bank.slot());
+        assert_eq!(paused.remaining_cost_units, 0);
+        assert_eq!(paused.latest_blockhash, [0; 32]);
+        assert_eq!(paused.target_bank_time_ms, 0);
+
+        record_receiver.resume(bank.bank_id());
+        assert_eq!(
+            progress_tracker.produce_progress_message(now),
+            Some(message)
+        );
+
         bank.fill_bank_with_ticks_for_tests();
         assert!(bank.is_complete());
         shared_leader_state.store(Arc::new(LeaderState::new(
@@ -470,6 +507,7 @@ mod tests {
             bank.slot(),
             now - Duration::from_nanos_u128(bank.ns_per_slot),
             Duration::from_nanos_u128(bank.ns_per_slot),
+            Duration::ZERO,
         );
         let message = progress_tracker.produce_progress_message(now).unwrap();
         assert_eq!(message.leader_state, agave_scheduler_bindings::LEADER_READY);
@@ -491,6 +529,7 @@ mod tests {
             MINIMUM_SLOTS_PER_EPOCH,
         ));
         assert_eq!(child_bank.epoch(), 1);
+        record_receiver.restart(child_bank.bank_id());
         shared_leader_state.store(Arc::new(LeaderState::new(
             Some(child_bank.clone()),
             child_bank.tick_height(),
@@ -517,64 +556,144 @@ mod tests {
     #[test]
     fn test_next_alpenglow_progress_deadline() {
         let started_at = Instant::now();
-        let slot_duration = Duration::from_millis(400);
-        assert_eq!(
-            next_alpenglow_progress_deadline(started_at, slot_duration, started_at),
-            Some(started_at + Duration::from_millis(20))
-        );
-        assert_eq!(
+        let deadline = |elapsed_ms, duration_ms, handover_compensation| {
             next_alpenglow_progress_deadline(
-                started_at,
-                slot_duration,
-                started_at + Duration::from_millis(19)
-            ),
-            Some(started_at + Duration::from_millis(20))
+                &AlpenglowSlotInfo {
+                    slot: 4,
+                    started_at,
+                    slot_duration: Duration::from_millis(duration_ms),
+                    handover_compensation,
+                },
+                started_at + Duration::from_millis(elapsed_ms),
+            )
+            .map(|deadline| deadline.duration_since(started_at))
+        };
+        assert_eq!(
+            deadline(0, 400, Duration::ZERO),
+            Some(Duration::from_millis(20))
         );
         assert_eq!(
-            next_alpenglow_progress_deadline(
-                started_at,
-                slot_duration,
-                started_at + Duration::from_millis(20)
-            ),
-            Some(started_at + Duration::from_millis(40))
+            deadline(19, 400, Duration::ZERO),
+            Some(Duration::from_millis(20))
         );
         assert_eq!(
-            next_alpenglow_progress_deadline(
-                started_at,
-                Duration::from_millis(200),
-                started_at + Duration::from_millis(413)
-            ),
-            Some(started_at + Duration::from_millis(420))
+            deadline(20, 400, Duration::ZERO),
+            Some(Duration::from_millis(40))
         );
         assert_eq!(
-            next_alpenglow_progress_deadline(started_at, Duration::ZERO, started_at),
-            None
+            deadline(413, 200, Duration::ZERO),
+            Some(Duration::from_millis(420))
+        );
+        assert_eq!(deadline(0, 0, Duration::ZERO), None);
+        assert_eq!(
+            deadline(174, 200, HANDOVER_COMPENSATION),
+            Some(Duration::from_millis(175))
+        );
+        assert_eq!(
+            deadline(175, 200, HANDOVER_COMPENSATION),
+            Some(Duration::from_millis(185))
         );
     }
 
     #[test]
     fn test_alpenglow_bank_progress() {
         let slot_duration = Duration::from_millis(400);
-        assert_eq!(
-            alpenglow_bank_progress(4, 4, Duration::from_millis(399), slot_duration),
-            95
+        let started_at = Instant::now();
+        let bank_progress = |bank_slot, slot, elapsed| {
+            alpenglow_bank_progress(
+                bank_slot,
+                &AlpenglowSlotInfo {
+                    slot,
+                    started_at,
+                    slot_duration,
+                    handover_compensation: Duration::ZERO,
+                },
+                elapsed,
+            )
+        };
+        assert_eq!(bank_progress(4, 4, Duration::from_millis(399)), 95);
+        assert_eq!(bank_progress(4, 4, slot_duration), 100);
+        assert_eq!(bank_progress(5, 4, slot_duration), 0);
+        assert_eq!(bank_progress(7, 8, Duration::ZERO), 100);
+        assert_eq!(bank_progress(8, 4, Duration::from_millis(1_600)), 0);
+    }
+
+    #[test]
+    fn test_progress_tracker_uses_compensated_first_slot_duration() {
+        let started_at = Instant::now();
+        let root_bank = Arc::new(Bank::new_for_tests(
+            &solana_genesis_config::create_genesis_config(1).0,
+        ));
+        let first_bank = Arc::new(Bank::new_from_parent(
+            root_bank,
+            SlotLeader::new_unique(),
+            4,
+        ));
+        let slot_duration = Duration::from_nanos_u128(first_bank.ns_per_slot);
+        let first_slot_duration = slot_duration - HANDOVER_COMPENSATION;
+        let clock = SharedAlpenglowSlotClock::default();
+        clock.update(4, started_at, slot_duration, HANDOVER_COMPENSATION);
+        let (record_sender, mut record_receiver) = record_channels(false);
+        record_receiver.restart(first_bank.bank_id());
+        let mut leader_state = SharedLeaderState::new(0, None, Some((4, 7)));
+        leader_state.store(Arc::new(LeaderState::new(
+            Some(first_bank.clone()),
+            0,
+            None,
+            Some((4, 7)),
+        )));
+        let mut tracker = ProgressTracker::new(
+            Arc::default(),
+            leader_state.clone(),
+            record_sender,
+            vec![],
+            clock,
         );
+
+        let message = tracker
+            .produce_progress_message(started_at + first_slot_duration - Duration::from_nanos(1))
+            .unwrap();
+        assert_eq!(message.current_slot_progress, 95);
         assert_eq!(
-            alpenglow_bank_progress(4, 4, slot_duration, slot_duration),
-            100
+            message.target_bank_time_ms,
+            first_slot_duration.as_millis() as u16
         );
+
+        let second_bank = Arc::new(Bank::new_from_parent(
+            first_bank,
+            SlotLeader::new_unique(),
+            5,
+        ));
+        record_receiver.restart(second_bank.bank_id());
+        leader_state.store(Arc::new(LeaderState::new(
+            Some(second_bank),
+            0,
+            None,
+            Some((5, 7)),
+        )));
+        let message = tracker
+            .produce_progress_message(started_at + first_slot_duration + slot_duration / 10)
+            .unwrap();
+        assert_eq!(message.current_slot, 5);
+        assert_eq!(message.current_slot_progress, 10);
         assert_eq!(
-            alpenglow_bank_progress(5, 4, slot_duration, slot_duration),
-            0
+            message.target_bank_time_ms,
+            slot_duration.as_millis() as u16
         );
+
+        leader_state.store(Arc::new(LeaderState::new(None, 0, None, Some((5, 7)))));
+        let message = tracker
+            .produce_progress_message(started_at + first_slot_duration)
+            .unwrap();
         assert_eq!(
-            alpenglow_bank_progress(7, 8, Duration::ZERO, slot_duration),
-            100
+            message.leader_state,
+            agave_scheduler_bindings::LEADER_STARTING
         );
-        assert_eq!(
-            alpenglow_bank_progress(8, 4, Duration::from_millis(1_600), slot_duration),
-            0
-        );
+        assert_eq!(message.current_slot, 5);
+        let message = tracker
+            .produce_progress_message(started_at + first_slot_duration + slot_duration * 3)
+            .unwrap();
+        assert_eq!(message.leader_state, agave_scheduler_bindings::NOT_LEADER);
     }
 
     #[test]
@@ -584,13 +703,14 @@ mod tests {
         let mut progress_tracker = ProgressTracker::new(
             Arc::default(),
             SharedLeaderState::new(0, None, Some((4, 7))),
+            record_channels(false).0,
             vec![],
             alpenglow_slot_clock.clone(),
         );
 
         assert!(progress_tracker.produce_progress_message(now).is_none());
 
-        alpenglow_slot_clock.update(4, now, Duration::from_secs(10));
+        alpenglow_slot_clock.update(4, now, Duration::from_secs(10), Duration::ZERO);
         let message = progress_tracker.produce_progress_message(now).unwrap();
         assert_eq!(
             message.leader_state,
@@ -605,13 +725,14 @@ mod tests {
             4,
             now - Duration::from_secs(40),
             Duration::from_secs(10),
+            Duration::ZERO,
         );
         let message = progress_tracker.produce_progress_message(now).unwrap();
         assert_eq!(message.leader_state, agave_scheduler_bindings::NOT_LEADER);
         assert_eq!(message.current_slot, 7);
         assert_eq!(message.current_slot_progress, 100);
 
-        alpenglow_slot_clock.update(8, now, Duration::from_secs(10));
+        alpenglow_slot_clock.update(8, now, Duration::from_secs(10), Duration::ZERO);
         let message = progress_tracker.produce_progress_message(now).unwrap();
         assert_eq!(message.leader_state, agave_scheduler_bindings::NOT_LEADER);
         assert_eq!(message.current_slot, 8);
@@ -631,18 +752,24 @@ mod tests {
             let mut tracker = ProgressTracker::new(
                 Arc::default(),
                 SharedLeaderState::new(0, None, Some((24, 27))),
+                record_channels(false).0,
                 vec![],
                 clock.clone(),
             );
             let window_duration = slot_duration * (8 - anchor_slot) as u32;
-            clock.update(anchor_slot, now - window_duration, slot_duration);
+            clock.update(
+                anchor_slot,
+                now - window_duration,
+                slot_duration,
+                Duration::ZERO,
+            );
             let message = tracker.produce_progress_message(now).unwrap();
             assert_eq!(message.leader_state, agave_scheduler_bindings::NOT_LEADER);
             assert_eq!(message.current_slot, 7);
             assert_eq!(message.current_slot_progress, 100);
 
             // A new observation replaces the capped progress estimate.
-            clock.update(8, now, Duration::from_secs(60));
+            clock.update(8, now, Duration::from_secs(60), Duration::ZERO);
             let message = tracker.produce_progress_message(now).unwrap();
             assert_eq!(message.leader_state, agave_scheduler_bindings::NOT_LEADER);
             assert_eq!(message.current_slot, 8);
@@ -657,7 +784,12 @@ mod tests {
             &solana_genesis_config::create_genesis_config(1).0,
         ));
         let clock = SharedAlpenglowSlotClock::default();
-        clock.update(0, now - Duration::from_secs(4), Duration::from_secs(1));
+        clock.update(
+            0,
+            now - Duration::from_secs(4),
+            Duration::from_secs(1),
+            Duration::ZERO,
+        );
         let mut shared_leader_state = SharedLeaderState::new(0, None, Some((0, 3)));
         shared_leader_state.store(Arc::new(LeaderState::new(
             Some(bank.clone()),
@@ -665,8 +797,15 @@ mod tests {
             None,
             Some((0, 3)),
         )));
-        let mut tracker =
-            ProgressTracker::new(Arc::default(), shared_leader_state.clone(), vec![], clock);
+        let (record_sender, mut record_receiver) = record_channels(false);
+        record_receiver.restart(bank.bank_id());
+        let mut tracker = ProgressTracker::new(
+            Arc::default(),
+            shared_leader_state.clone(),
+            record_sender,
+            vec![],
+            clock,
+        );
 
         let message = tracker.produce_progress_message(now).unwrap();
         assert_eq!(message.leader_state, agave_scheduler_bindings::LEADER_READY);
@@ -685,6 +824,7 @@ mod tests {
         let mut progress_tracker = ProgressTracker::new(
             Arc::default(),
             SharedLeaderState::new(0, None, None),
+            record_channels(false).0,
             vec![],
             SharedAlpenglowSlotClock::default(),
         );

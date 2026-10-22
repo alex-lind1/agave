@@ -114,6 +114,10 @@ impl<Tx: TransactionWithMeta> ConsumeWorker<Tx> {
         if bank.slot() != work.target_slot {
             return Ok(ProcessingStatus::CouldNotProcess(work));
         }
+        if !self.consumer.is_recording(bank) {
+            self.retry(work)?;
+            return Ok(ProcessingStatus::Processed);
+        }
         self.metrics
             .count_metrics
             .num_messages_processed
@@ -226,7 +230,6 @@ pub(crate) mod external {
     }
 
     type Tx = RuntimeTransaction<ResolvedTransactionView<TransactionPtr>>;
-    type MessageResult = Result<(bool, ExecutionWorkerToPackMessage), ExternalConsumeWorkerError>;
 
     #[derive(Debug)]
     enum IterationResult {
@@ -259,17 +262,12 @@ pub(crate) mod external {
             mut receiver: shaq::spsc::Consumer<PackToExecutionWorkerMessage>,
             mut sender: shaq::spsc::Producer<ExecutionWorkerToPackMessage>,
         ) -> Result<(), ExternalConsumeWorkerError> {
-            let mut should_drain_executes = false;
             let mut did_work = false;
             let mut last_empty_time = Instant::now();
             let mut sleep_duration = STARTING_SLEEP_DURATION;
 
             while !self.exit.load(Ordering::Relaxed) {
-                match self.iterate_execution(
-                    &mut receiver,
-                    &mut sender,
-                    &mut should_drain_executes,
-                )? {
+                match self.iterate_execution(&mut receiver, &mut sender)? {
                     IterationResult::ProcessedMessage => {
                         did_work = true;
                     }
@@ -293,7 +291,6 @@ pub(crate) mod external {
             &mut self,
             receiver: &mut shaq::spsc::Consumer<PackToExecutionWorkerMessage>,
             sender: &mut shaq::spsc::Producer<ExecutionWorkerToPackMessage>,
-            should_drain_executes: &mut bool,
         ) -> Result<IterationResult, ExternalConsumeWorkerError> {
             self.allocator.clean_remote_frees();
             let capacity = NonZeroUsize::new(receiver.capacity())
@@ -302,12 +299,8 @@ pub(crate) mod external {
                 return Ok(IterationResult::Idle);
             };
 
-            *should_drain_executes = false;
             for message in messages {
-                // If the bank is unavailable, drain executes for the remainder of the batch.
-                let (drain, response) =
-                    self.process_message(&message, *should_drain_executes, false)?;
-                *should_drain_executes |= drain;
+                let response = self.process_message(&message, false)?;
                 sender
                     .try_write(response)
                     .map_err(|_| ExternalConsumeWorkerError::SenderDisconnected)?;
@@ -316,20 +309,15 @@ pub(crate) mod external {
             Ok(IterationResult::ProcessedMessage)
         }
 
-        /// Return whether to drain the rest of the batch and the response message.
         fn process_message(
             &mut self,
             message: &PackToExecutionWorkerMessage,
-            should_drain_executes: bool,
             simulate: bool,
-        ) -> MessageResult {
+        ) -> Result<ExecutionWorkerToPackMessage, ExternalConsumeWorkerError> {
             if !Self::validate_message(message) {
-                return Ok((
-                    false,
-                    self.return_unprocessed_message(
-                        message,
-                        agave_scheduler_bindings::processed_codes::INVALID,
-                    ),
+                return Ok(self.return_unprocessed_message(
+                    message,
+                    agave_scheduler_bindings::processed_codes::INVALID,
                 ));
             }
 
@@ -338,47 +326,37 @@ pub(crate) mod external {
                 .num_messages_processed
                 .fetch_add(1, Ordering::Relaxed);
 
-            self.execute_batch(message, should_drain_executes, simulate)
+            self.execute_batch(message, simulate)
         }
 
-        /// Return whether to drain the rest of the batch and the response message.
         fn execute_batch(
             &mut self,
             message: &PackToExecutionWorkerMessage,
-            should_drain_executes: bool,
             simulate: bool,
-        ) -> MessageResult {
-            if should_drain_executes {
-                return self
-                    .return_not_included_with_reason(
-                        message,
-                        not_included_reasons::BANK_NOT_AVAILABLE,
-                        0,
-                    )
-                    .map(|response| (true, response));
-            }
-
+        ) -> Result<ExecutionWorkerToPackMessage, ExternalConsumeWorkerError> {
             let Some(leader_state) = active_leader_state(&self.shared_leader_state) else {
-                return self
-                    .return_not_included_with_reason(
-                        message,
-                        not_included_reasons::BANK_NOT_AVAILABLE,
-                        0,
-                    )
-                    .map(|response| (true, response));
+                return self.return_not_included_with_reason(
+                    message,
+                    not_included_reasons::BANK_NOT_AVAILABLE,
+                    0,
+                );
             };
 
             let bank = leader_state
                 .working_bank()
                 .expect("active_leader_state should only return an active bank");
             if bank.slot() > message.max_working_slot {
-                return Ok((
-                    false,
-                    self.return_unprocessed_message(
-                        message,
-                        agave_scheduler_bindings::processed_codes::MAX_WORKING_SLOT_EXCEEDED,
-                    ),
+                return Ok(self.return_unprocessed_message(
+                    message,
+                    agave_scheduler_bindings::processed_codes::MAX_WORKING_SLOT_EXCEEDED,
                 ));
+            }
+            if !simulate && !self.transaction_consumer.is_recording(bank) {
+                return self.return_not_included_with_reason(
+                    message,
+                    not_included_reasons::BANK_NOT_AVAILABLE,
+                    bank.slot(),
+                );
             }
 
             // SAFETY: Assumption that external scheduler does not pass messages with batch regions
@@ -399,12 +377,10 @@ pub(crate) mod external {
                 all_or_nothing: message.flags & execution_message_flags::ALL_OR_NOTHING != 0,
             };
             if execution_flags.all_or_nothing && translation_results.len() != transactions.len() {
-                let response = self.execution_response(
+                return self.execution_response(
                     message,
                     Self::all_or_nothing_translate_iterator(&translation_results, bank.slot()),
-                )?;
-
-                return Ok((false, response));
+                );
             }
             let output = self
                 .transaction_consumer
@@ -422,18 +398,14 @@ pub(crate) mod external {
                 .execute_and_commit_transactions_output
                 .commit_transactions_result
             else {
-                // Recording failed (slot ended during processing).
-                // Return as bank not available so the scheduler can retry.
-                return self
-                    .return_not_included_with_reason(
-                        message,
-                        not_included_reasons::BANK_NOT_AVAILABLE,
-                        bank.slot(),
-                    )
-                    .map(|response| (true, response));
+                return self.return_not_included_with_reason(
+                    message,
+                    not_included_reasons::BANK_NOT_AVAILABLE,
+                    bank.slot(),
+                );
             };
 
-            let response = self.execution_response(
+            self.execution_response(
                 message,
                 Self::consume_response_iterator(
                     &translation_results,
@@ -442,9 +414,7 @@ pub(crate) mod external {
                     bank,
                     &execution_flags,
                 ),
-            )?;
-
-            Ok((false, response))
+            )
         }
 
         fn execution_response(
@@ -702,7 +672,7 @@ pub(crate) mod external {
             let Some(message) = receiver.try_read() else {
                 return Ok(IterationResult::Idle);
             };
-            let (_, response) = self.process_message(&message, false, true)?;
+            let response = self.process_message(&message, true)?;
             self.send_simulation_response(sender, response);
             Ok(IterationResult::ProcessedMessage)
         }
@@ -775,7 +745,6 @@ pub(crate) mod external {
             worker: ExternalWorker,
             receiver: shaq::spsc::Consumer<PackToExecutionWorkerMessage>,
             sender: shaq::spsc::Producer<ExecutionWorkerToPackMessage>,
-            should_drain_executes: bool,
             simulate_workers: Vec<AgaveSimulateWorkerSession>,
             client_simulate_workers: Option<ClientSimulateWorkerSession>,
         }
@@ -800,11 +769,9 @@ pub(crate) mod external {
             }
 
             fn iterate(&mut self) -> Result<(), ExternalConsumeWorkerError> {
-                let result = self.worker.iterate_execution(
-                    &mut self.receiver,
-                    &mut self.sender,
-                    &mut self.should_drain_executes,
-                )?;
+                let result = self
+                    .worker
+                    .iterate_execution(&mut self.receiver, &mut self.sender)?;
                 assert_matches!(result, IterationResult::ProcessedMessage);
                 Ok(())
             }
@@ -969,7 +936,6 @@ pub(crate) mod external {
                 worker,
                 receiver: agave_worker.pack_to_worker,
                 sender: agave_worker.worker_to_pack,
-                should_drain_executes: false,
                 simulate_workers: agave_session.simulate_workers,
                 client_simulate_workers: client_session.simulate_workers,
             }
@@ -1371,7 +1337,7 @@ pub(crate) mod external {
         }
 
         #[test]
-        fn test_process_message_drains_execute_with_available_bank() {
+        fn test_multiple_execute_requests_without_active_bank() {
             let mut test_frame = setup_external_test_frame();
             let batch1 = test_frame.allocate_batch(&[wincode::serialize(&transfer(
                 &test_frame.mint_keypair,
@@ -1400,7 +1366,6 @@ pub(crate) mod external {
             });
 
             test_frame.iterate().unwrap();
-            assert!(test_frame.should_drain_executes);
             let first = test_frame.recv_response();
             let first_responses = test_frame.execution_responses(&first.responses);
             assert_eq!(first_responses.len(), 1);
@@ -1421,6 +1386,50 @@ pub(crate) mod external {
 
             test_frame.free_batch(batch1);
             test_frame.free_batch(batch2);
+        }
+
+        #[test_case(false; "bank_installation")]
+        #[test_case(true; "recording_resume")]
+        fn test_execution_rechecks_bank_availability(recording_paused: bool) {
+            let mut test_frame = setup_external_test_frame();
+            if recording_paused {
+                test_frame.enable_execution();
+                test_frame.record_receiver.shutdown();
+            }
+
+            let recipient = Pubkey::new_unique();
+            let batch = test_frame.allocate_batch(&[wincode::serialize(&transfer(
+                &test_frame.mint_keypair,
+                &recipient,
+                1,
+                test_frame.bank.confirmed_last_blockhash(),
+            ))
+            .unwrap()]);
+            let message = PackToExecutionWorkerMessage {
+                flags: 0,
+                max_working_slot: test_frame.bank.slot(),
+                batch: batch.region,
+            };
+
+            let response = test_frame.worker.process_message(&message, false).unwrap();
+            let responses = test_frame.execution_responses(&response.responses);
+            assert_eq!(
+                responses[0].not_included_reason,
+                not_included_reasons::BANK_NOT_AVAILABLE
+            );
+            assert_eq!(test_frame.bank.get_balance(&recipient), 0);
+
+            if recording_paused {
+                test_frame.record_receiver.resume(test_frame.bank.bank_id());
+            } else {
+                test_frame.enable_execution();
+            }
+            let response = test_frame.worker.process_message(&message, false).unwrap();
+            let responses = test_frame.execution_responses(&response.responses);
+            assert_eq!(responses[0].execution_status, execution_statuses::SUCCESS);
+            assert_eq!(test_frame.bank.get_balance(&recipient), 1);
+
+            test_frame.free_batch(batch);
         }
 
         #[test]

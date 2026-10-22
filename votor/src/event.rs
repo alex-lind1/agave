@@ -24,6 +24,13 @@ pub struct LeaderWindowInfo {
     pub end_slot: Slot,
     pub parent_block: Block,
     pub block_timer: Instant,
+    /// Votor's choice of timing rule for this window's vote deadlines.
+    /// Block creation uses that choice for its recording cutoff.
+    /// `Some(true)` selects SIMD-0630 timing. `Some(false)` selects legacy timing.
+    /// With `None`, block creation checks the feature gate against its current
+    /// root when starting the window. If Votor's choice arrives later, block
+    /// creation uses it for the rest of the window.
+    pub compensation_enabled: Option<bool>,
 }
 
 pub type VotorEventSender = Sender<VotorEvent>;

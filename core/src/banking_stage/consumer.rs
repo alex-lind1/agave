@@ -125,6 +125,12 @@ impl Consumer {
         }
     }
 
+    pub(super) fn is_recording(&self, bank: &Bank) -> bool {
+        self.transaction_recorder
+            .record_sender
+            .is_recording(bank.bank_id())
+    }
+
     #[cfg(test)]
     pub fn process_and_record_transactions(
         &self,
@@ -427,15 +433,23 @@ impl Consumer {
         execute_and_commit_timings.freeze_lock_us = freeze_lock_us;
         drop(tx_execution_guard);
 
-        let reserved_bytes =
-            bank.entry_bytes_budget()
-                .reserve(entry_bytes)
-                .map_err(|err| match err {
-                    EntryBytesReserveError::ExceedsSlotLimit => PohRecorderError::MaxHeightReached,
-                });
+        let entry_bytes_budget =
+            (!processed_transactions.is_empty()).then(|| bank.entry_bytes_budget());
+        let reserved_bytes = entry_bytes_budget.map_or(Ok(()), |budget| {
+            budget.reserve(entry_bytes).map_err(|err| match err {
+                EntryBytesReserveError::ExceedsSlotLimit => PohRecorderError::MaxHeightReached,
+            })
+        });
         let (record_transactions_summary, record_us) = measure_us!(reserved_bytes.map(|_| {
-            self.transaction_recorder
-                .record_transactions(bank.bank_id(), processed_transactions)
+            let summary = self
+                .transaction_recorder
+                .record_transactions(bank.bank_id(), processed_transactions);
+            if summary.result.is_err()
+                && let Some(budget) = entry_bytes_budget
+            {
+                budget.release(entry_bytes);
+            }
+            summary
         }));
         execute_and_commit_timings.record_us = record_us;
 
@@ -602,7 +616,10 @@ mod tests {
             bank_forks::BankForks,
             transaction_execution::{TransactionStatusMessage, TransactionStatusSender},
         },
-        solana_runtime_transaction::runtime_transaction::RuntimeTransaction,
+        solana_runtime_transaction::{
+            runtime_transaction::RuntimeTransaction,
+            transaction_with_meta::StaticTransactionWithMeta,
+        },
         solana_signer::Signer,
         solana_system_interface::program as system_program,
         solana_system_transaction as system_transaction,
@@ -800,6 +817,7 @@ mod tests {
             }
         );
         assert!(commit_transactions_result.is_ok());
+        let entry_bytes_consumed = bank.entry_bytes_budget().consumed();
 
         // When poh is near end of slot, it will be shutdown.
         record_receiver.shutdown();
@@ -846,6 +864,24 @@ mod tests {
         );
 
         assert_eq!(bank.get_balance(&pubkey), 1);
+        assert_eq!(bank.entry_bytes_budget().consumed(), entry_bytes_consumed);
+
+        record_receiver.resume(bank.bank_id());
+        let output = consumer.process_and_record_transactions(&bank, &transactions);
+        assert!(
+            output
+                .execute_and_commit_transactions_output
+                .commit_transactions_result
+                .is_ok()
+        );
+        assert_eq!(bank.get_balance(&pubkey), 3);
+        assert_eq!(record_receiver.try_recv().unwrap().bank_id, bank.bank_id());
+        assert_eq!(
+            bank.entry_bytes_budget().consumed(),
+            entry_bytes_consumed
+                + SERIALIZED_ENTRIES_OVERHEAD
+                + transactions[0].serialized_size() as u64,
+        );
     }
 
     #[test]
@@ -952,6 +988,7 @@ mod tests {
             }
         );
         assert!(retryable_transaction_indexes.is_empty());
+        assert_eq!(bank.entry_bytes_budget().consumed(), 0);
         assert_eq!(
             commit_transactions_result.ok(),
             Some(vec![

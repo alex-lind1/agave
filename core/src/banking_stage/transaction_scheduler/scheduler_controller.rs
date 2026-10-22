@@ -25,6 +25,7 @@ use {
     solana_clock::DEFAULT_MS_PER_SLOT,
     solana_cost_model::cost_tracker::SharedBlockCost,
     solana_measure::measure_us,
+    solana_poh::record_channels::RecordSender,
     solana_runtime::{bank::BankId, bank_forks::SharableBanks},
     solana_svm::transaction_error_metrics::TransactionErrorMetrics,
     std::{
@@ -152,6 +153,7 @@ where
     config: SchedulerConfig,
     /// Decision maker for determining what should be done with transactions.
     decision_maker: DecisionMaker,
+    record_sender: RecordSender,
     receive_and_buffer: R,
     sharable_banks: SharableBanks,
     /// Container for transaction state.
@@ -186,6 +188,7 @@ where
         exit: Arc<AtomicBool>,
         config: SchedulerConfig,
         decision_maker: DecisionMaker,
+        record_sender: RecordSender,
         receive_and_buffer: R,
         sharable_banks: SharableBanks,
         scheduler: S,
@@ -199,6 +202,7 @@ where
             exit,
             config,
             decision_maker,
+            record_sender,
             receive_and_buffer,
             sharable_banks,
             container: R::Container::with_capacity(container_capacity),
@@ -360,6 +364,9 @@ where
     ) -> Result<usize, SchedulerError> {
         let scheduled = match decision {
             BufferedPacketsDecision::Consume(bank) => {
+                if !self.record_sender.is_recording(bank.bank_id()) {
+                    return Ok(0);
+                }
                 let scheduling_budget = cost_pacer
                     .expect("cost pacer must be set for Consume")
                     .scheduling_budget(now);
@@ -632,7 +639,10 @@ mod tests {
         solana_ledger::genesis_utils::GenesisConfigInfo,
         solana_message::Message,
         solana_nonce::{self as nonce, state::DurableNonce},
-        solana_poh::poh_recorder::{LeaderState, SharedLeaderState},
+        solana_poh::{
+            poh_recorder::{LeaderState, SharedLeaderState},
+            record_channels::{RecordReceiver, record_channels},
+        },
         solana_pubkey::Pubkey,
         solana_runtime::{
             bank::{Bank, BankIdGenerator},
@@ -697,6 +707,7 @@ mod tests {
         mint_keypair: Keypair,
         banking_packet_sender: Sender<BankingPacketBatch>,
         shared_leader_state: SharedLeaderState,
+        record_receiver: RecordReceiver,
         consume_work_receivers: Vec<Receiver<ConsumeWork<Tx>>>,
         finished_consume_work_sender: Sender<FinishedConsumeWork<Tx>>,
     }
@@ -735,6 +746,8 @@ mod tests {
         let (bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
 
         let shared_leader_state = SharedLeaderState::new(0, None, None);
+        let (record_sender, mut record_receiver) = record_channels(false);
+        record_receiver.restart(bank.bank_id());
 
         let decision_maker = DecisionMaker::new(
             shared_leader_state.clone(),
@@ -753,6 +766,7 @@ mod tests {
             bank_forks: bank_forks.clone(),
             mint_keypair,
             shared_leader_state,
+            record_receiver,
             banking_packet_sender,
             consume_work_receivers,
             finished_consume_work_sender,
@@ -768,6 +782,7 @@ mod tests {
             exit,
             SchedulerConfig::default(),
             decision_maker,
+            record_sender,
             receive_and_buffer,
             bank_forks.read().unwrap().sharable_banks(),
             scheduler,
@@ -1015,7 +1030,7 @@ mod tests {
     }
 
     #[test]
-    fn test_schedule_consume_single_threaded_no_conflicts() {
+    fn test_schedule_consume_waits_for_recording_to_resume() {
         let (mut test_frame, mut scheduler_controller) =
             create_test_frame(1, test_create_transaction_view_receive_and_buffer);
         let TestFrame {
@@ -1024,6 +1039,7 @@ mod tests {
             shared_leader_state,
             banking_packet_sender,
             consume_work_receivers,
+            record_receiver,
             ..
         } = &mut test_frame;
 
@@ -1061,6 +1077,11 @@ mod tests {
             .send(to_banking_packet_batch(&txs))
             .unwrap();
 
+        record_receiver.shutdown();
+        test_receive_then_schedule(&mut scheduler_controller);
+        assert!(consume_work_receivers[0].is_empty());
+
+        record_receiver.resume(bank.bank_id());
         test_receive_then_schedule(&mut scheduler_controller);
         let consume_work = consume_work_receivers[0].try_recv().unwrap();
         assert_eq!(consume_work.target_slot, bank.slot());

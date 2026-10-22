@@ -69,6 +69,7 @@ Release channels have their own copy of this changelog:
 #### Changes
 
 * Changed the default account storage file format to SplitFile.
+* Implemented [SIMD-0630](https://github.com/solana-foundation/solana-improvement-documents/pull/630). Starting in the activation epoch, the 25 ms first-slot compensation replaces Agave's 50 ms production buffer and advances voting timeouts by 25 ms across the leader window. Finalize the activation transaction well before the epoch boundary so validators can see it in their rooted state before switching.
 
 ### CLI
 

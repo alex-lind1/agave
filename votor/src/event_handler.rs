@@ -4,7 +4,10 @@
 use {
     crate::{
         commitment::{CommitmentType, update_commitment_cache},
-        common::{blocking_send, nonblocking_send},
+        common::{
+            blocking_send, flh_slot_time_compensation_enabled, leader_handover_compensation,
+            nonblocking_send,
+        },
         event::{
             CompletedBlock, LatestSwitchRequest, RepairEvent, RepairEventSender, SwitchBankEvent,
             VotorEvent, VotorEventReceiver,
@@ -103,6 +106,7 @@ struct LocalContext {
     pub(crate) pending_blocks: PendingBlocks,
     pub(crate) finalized_blocks: BTreeSet<Block>,
     pub(crate) received_shred: BTreeSet<Slot>,
+    parent_ready_compensation: BTreeMap<Slot, bool>,
     pub(crate) stats: EventHandlerStats,
     /// When in standstill, tracks the highest finalized slot at the time standstill was detected.
     /// Used to calculate dynamic timeout extensions (5% per leader window since standstill).
@@ -146,6 +150,7 @@ impl EventHandler {
                 pending_blocks: PendingBlocks::default(),
                 finalized_blocks: BTreeSet::default(),
                 received_shred: BTreeSet::default(),
+                parent_ready_compensation: BTreeMap::new(),
                 stats: EventHandlerStats::new(),
                 standstill_slot: None,
             };
@@ -257,14 +262,41 @@ impl EventHandler {
         let my_pubkey = &local_context.my_pubkey;
         info!("{my_pubkey}: Parent ready {slot} {parent_block:?}");
         let now = Instant::now();
+        let root_bank = vctx.sharable_banks.root();
+        let delta_block = Duration::from_nanos_u128(root_bank.ns_per_slot_at_slot(slot));
+        while let Some(entry) = local_context.parent_ready_compensation.first_entry()
+            && *entry.key() <= root_bank.slot()
+        {
+            entry.remove();
+        }
+        // Keep the first timing decision for this slot, just like the vote timer.
+        let compensation_enabled = *local_context
+            .parent_ready_compensation
+            .entry(slot)
+            .or_insert_with(|| flh_slot_time_compensation_enabled(&root_bank, slot));
+        let handover_compensation = leader_handover_compensation(slot, compensation_enabled);
         nonblocking_send(
             &local_context.my_pubkey,
             &vctx.consensus_metrics_sender,
-            (now, ConsensusMetricsEvent::ParentReadySeen { slot }),
+            (
+                now,
+                ConsensusMetricsEvent::ParentReadySeen {
+                    slot,
+                    slot_duration: delta_block,
+                    handover_compensation,
+                },
+            ),
             "consensus_metrics_sender",
         )
         .map_err(EventLoopError::ChannelDisconnected)?;
-        Self::record_window_start(slot, Instant::now(), ctx, vctx);
+        let delta_first_block = delta_block.saturating_sub(handover_compensation);
+        let window_start = if handover_compensation.is_zero() {
+            Instant::now()
+        } else {
+            now
+        };
+        ctx.alpenglow_slot_clock
+            .update(slot, window_start, delta_block, handover_compensation);
 
         // We need to ensure that we've replayed the parent bank.
         if parent_block.slot > vctx.sharable_banks.root().slot() {
@@ -273,13 +305,16 @@ impl EventHandler {
 
         vctx.vote_history.add_parent_ready(slot, parent_block);
         Self::check_pending_blocks(my_pubkey, &mut local_context.pending_blocks, vctx, votes)?;
-        let root_bank = vctx.sharable_banks.root();
-        let delta_block = Duration::from_nanos_u128(root_bank.ns_per_slot_at_slot(slot));
-        let delta_first_fec_set = delta_block;
+        let timeout_start = if handover_compensation.is_zero() {
+            Instant::now()
+        } else {
+            window_start
+        };
         let timeout_inserted = timer_manager.write().set_timeouts(
             slot,
+            timeout_start,
             local_context.standstill_slot,
-            delta_first_fec_set,
+            delta_first_block,
             delta_block,
         );
         if timeout_inserted {
@@ -490,7 +525,11 @@ impl EventHandler {
             }
 
             // It is time to produce our leader window
-            VotorEvent::ProduceWindow(window_info) => {
+            VotorEvent::ProduceWindow(mut window_info) => {
+                window_info.compensation_enabled = local_context
+                    .parent_ready_compensation
+                    .get(&window_info.start_slot)
+                    .copied();
                 info!("{}: ProduceWindow {window_info:?}", local_context.my_pubkey);
                 nonblocking_send(
                     &local_context.my_pubkey,
@@ -612,18 +651,6 @@ impl EventHandler {
             }
         }
         Ok(votes)
-    }
-
-    fn record_window_start(
-        slot: Slot,
-        started_at: Instant,
-        ctx: &SharedContext,
-        vctx: &VotingContext,
-    ) {
-        let root_bank = vctx.sharable_banks.root();
-        let slot_duration = Duration::from_nanos_u128(root_bank.ns_per_slot_at_slot(slot));
-        ctx.alpenglow_slot_clock
-            .update(slot, started_at, slot_duration);
     }
 
     /// Under normal cases we should have a parent ready for first slot of every window.
@@ -1091,6 +1118,7 @@ mod tests {
         crossbeam_channel::{Receiver, Sender, TryRecvError, bounded},
         parking_lot::RwLock as PlRwLock,
         solana_bls_signatures::{keypair::Keypair as BLSKeypair, signature::SignatureAffine},
+        solana_feature_gate_interface::{Feature, create_account},
         solana_gossip::{cluster_info::ClusterInfo, contact_info::ContactInfo},
         solana_hash::Hash,
         solana_keypair::Keypair,
@@ -1141,6 +1169,16 @@ mod tests {
         vote_history_storage: Arc<FileVoteHistoryStorage>,
         // Keep the temp directory alive for vote history and bank hash details.
         _test_dir: TempDir,
+    }
+
+    #[test]
+    fn test_handover_compensation_only_applies_to_first_slot() {
+        assert_eq!(leader_handover_compensation(0, false), Duration::ZERO);
+        assert_eq!(
+            leader_handover_compensation(0, true),
+            crate::common::HANDOVER_COMPENSATION,
+        );
+        assert_eq!(leader_handover_compensation(1, true), Duration::ZERO);
     }
 
     struct DirectBankForksController {
@@ -1302,6 +1340,7 @@ mod tests {
             pending_blocks: BTreeMap::new(),
             finalized_blocks: BTreeSet::new(),
             received_shred: BTreeSet::new(),
+            parent_ready_compensation: BTreeMap::new(),
             stats: EventHandlerStats::default(),
             standstill_slot: None,
         };
@@ -1447,6 +1486,7 @@ mod tests {
                     end_slot,
                     parent_block,
                     block_timer: Instant::now(),
+                    compensation_enabled: None,
                 }),
                 &self.timer_manager,
                 &self.shared_context,
@@ -1710,10 +1750,15 @@ mod tests {
             .unwrap()
             .sharable_banks()
             .root();
+        let slot_duration = Duration::from_nanos_u128(root_bank.ns_per_slot_at_slot(slot));
         let bank1 = test_context.create_block_and_send_block_event(slot, root_bank);
         let block_id_1 = bank1.block_id().unwrap();
 
-        test_context.check_for_metrics_event(ConsensusMetricsEvent::ParentReadySeen { slot });
+        test_context.check_for_metrics_event(ConsensusMetricsEvent::ParentReadySeen {
+            slot,
+            slot_duration,
+            handover_compensation: Duration::ZERO,
+        });
 
         // We should receive Notarize Vote for block 1
         test_context.check_for_vote(&Vote::new_notarization_vote(Block {
@@ -2120,6 +2165,52 @@ mod tests {
         // We can trigger safe_to_skip event again, this should be a no-op
         test_context.send_safe_to_skip_event(1);
         test_context.check_no_vote_or_commitment();
+    }
+
+    #[test]
+    fn test_produce_window_uses_parent_ready_timing_after_root_advances() {
+        let mut test_context = setup();
+        let root_bank = test_context.voting_context.sharable_banks.root();
+        let start_slot = root_bank.epoch_schedule().get_first_slot_in_epoch(1);
+        let feature_id = agave_feature_set::flh_slot_time_compensation::id();
+        let mut prev_bank =
+            Bank::new_from_parent(root_bank, SlotLeader::new_unique(), start_slot - 2);
+        prev_bank.deactivate_feature(&feature_id);
+        prev_bank.freeze();
+        let prev_bank = {
+            let mut bank_forks = test_context.bank_forks.write().unwrap();
+            let bank = bank_forks.insert(prev_bank).clone_without_scheduler();
+            bank_forks.set_root(bank.slot(), None, Some(bank.slot()));
+            bank
+        };
+        assert!(!flh_slot_time_compensation_enabled(&prev_bank, start_slot));
+
+        let parent_block = Block::new_unique(start_slot - 1);
+        let parent_bank =
+            Bank::new_from_parent(prev_bank, SlotLeader::new_unique(), parent_block.slot);
+        parent_bank.store_account(&feature_id, &create_account(&Feature::default(), 1));
+        parent_bank.set_block_id(Some(parent_block.block_id));
+        parent_bank.freeze();
+        test_context.bank_forks.write().unwrap().insert(parent_bank);
+
+        test_context.send_parent_ready_event(start_slot, parent_block);
+        assert!(test_context.timer_manager.read().is_timeout_set(start_slot));
+        test_context.bank_forks.write().unwrap().set_root(
+            parent_block.slot,
+            None,
+            Some(parent_block.slot),
+        );
+        let root_bank = test_context.voting_context.sharable_banks.root();
+        assert!(flh_slot_time_compensation_enabled(&root_bank, start_slot));
+
+        test_context.send_parent_ready_event(start_slot, parent_block);
+        test_context.send_produce_window_event(
+            start_slot,
+            last_of_consecutive_leader_slots(start_slot),
+            parent_block,
+        );
+        let window = test_context.leader_window_info_receiver.try_recv().unwrap();
+        assert_eq!(window.compensation_enabled, Some(false));
     }
 
     #[test]
